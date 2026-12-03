@@ -6,7 +6,7 @@
 .DESCRIPTION
     For every video file it runs these stages:
 
-      1. TRIAGE (always)   - ffprobe metadata: codec, bitrate, bits-per-pixel, audio share, HDR, interlacing.
+      1. TRIAGE (default)  - ffprobe metadata: codec, bitrate, bits-per-pixel, audio share, HDR, interlacing.
       2. SAMPLE ENCODE     - Cuts several short clips spread across the file, encodes them with your
                              intended settings, and extrapolates size savings and total encode time.
                              Enabled by default; disable with -SkipSample.
@@ -16,6 +16,7 @@
                              HandBrakeCLI command lines.
       5. RE-ENCODE (optional) - With -Reencode the script runs the ffmpeg encode itself, asking for
                              confirmation per file. The original file is never modified or deleted.
+                             Use -EncodeImmediately to skip stages 1-4 and start the real encode directly.
 
     Requirements (all free):  winget install Gyan.FFmpeg   (the "full" build includes libx265, libsvtav1, libvmaf)
     Optional: HandBrakeCLI (only used to print equivalent arguments).
@@ -77,6 +78,10 @@
     After analysis, offer to run the real re-encode (WORTH IT and MARGINAL files). Honors -Confirm and -WhatIf.
     Use -Confirm:$false to run without prompting.
 
+.PARAMETER EncodeImmediately
+    Skip triage, sample encoding, VMAF, and verdict generation; start the real encode for every input file.
+    Stream metadata is still read to configure the encode. Honors -Confirm and -WhatIf.
+
 .PARAMETER Force
     With -Reencode, also re-encode files whose verdict is NOT WORTH IT.
 
@@ -113,6 +118,10 @@
 .EXAMPLE
     .\Test-ReencodeWorth.ps1 'D:\Movies\Film.mkv' -Codec av1 -Reencode
     Analyze with SVT-AV1, then prompt before encoding.
+
+.EXAMPLE
+    .\Test-ReencodeWorth.ps1 'D:\Movies\Film.mkv' -EncodeImmediately
+    Skip analysis and prompt before starting the real x265 encode.
 
 .EXAMPLE
     .\Test-ReencodeWorth.ps1 'D:\Movies\Film.mkv' -MaxHeight 1080 -Reencode
@@ -178,6 +187,7 @@ param(
   [int]$MinSavedMB = 500,
 
   [switch]$Reencode,
+  [switch]$EncodeImmediately,
   [switch]$Force,
   [string]$OutputDir,
   [string]$TempDir,
@@ -1586,7 +1596,7 @@ if (-not $Script:FfmpegExe -or -not $Script:FfprobeExe) {
 $caps = Get-FfmpegCapabilities
 if (-not $UseGpu -and $Codec -eq 'x265' -and -not $caps.Libx265) { throw 'This ffmpeg build lacks libx265. Install the Gyan "full" build.' }
 if (-not $UseGpu -and $Codec -eq 'av1' -and -not $caps.SvtAv1) { throw 'This ffmpeg build lacks libsvtav1. Install the Gyan "full" build.' }
-if (-not $SkipSample -and -not $SkipVmaf -and -not $caps.Libvmaf) {
+if (-not $EncodeImmediately -and -not $SkipSample -and -not $SkipVmaf -and -not $caps.Libvmaf) {
   Write-Warning 'This ffmpeg build lacks libvmaf; quality verification will be skipped. The Gyan "full" build includes it.'
   $SkipVmaf = $true
 }
@@ -1610,12 +1620,17 @@ if ($UseGpu) {
 
 if ($OutputDir -and -not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 $tempRoot = if ($TempDir) { $TempDir } else { [System.IO.Path]::GetTempPath() }
-if (-not (Test-Path -LiteralPath $tempRoot)) { New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null }
+if (-not $EncodeImmediately -and -not (Test-Path -LiteralPath $tempRoot)) { New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null }
 
 $files = @(Get-VideoFiles -Paths $Path -Recurse:$Recurse)
 if ($files.Count -eq 0) { throw 'No video files found.' }
 $resolutionLabel = if ($MaxHeight -gt 0) { ", max ${MaxHeight}p" } else { '' }
-Write-Host ('Analyzing {0} file(s): {1} CRF {2} preset {3}{4}{5}' -f $files.Count, $Codec, $Crf, $Preset, $resolutionLabel, $(if ($SkipSample) { ' (triage only)' } else { '' })) -ForegroundColor White
+if ($EncodeImmediately) {
+  Write-Host ('Encoding {0} file(s) directly: {1} CRF {2} preset {3}{4}' -f $files.Count, $Codec, $Crf, $Preset, $resolutionLabel) -ForegroundColor White
+}
+else {
+  Write-Host ('Analyzing {0} file(s): {1} CRF {2} preset {3}{4}{5}' -f $files.Count, $Codec, $Crf, $Preset, $resolutionLabel, $(if ($SkipSample) { ' (triage only)' } else { '' })) -ForegroundColor White
+}
 Write-Host "CPU: $cpuName" -ForegroundColor DarkGray
 if ($selectedGpu) {
   Write-Host ('Encoding backend: GPU - {0} ({1}); VMAF and non-encoding analysis use the CPU.' -f $selectedGpu.Name, $gpuEncoderName) -ForegroundColor Cyan
@@ -1632,11 +1647,14 @@ foreach ($file in $files) {
   Write-Host ('=== [{0}/{1}] {2}' -f $i, $files.Count, $file.FullName) -ForegroundColor White
   try {
     $info = Get-MediaInfo -LiteralPath $file.FullName
-    $triage = Get-TriageAssessment -Info $info -Codec $Codec -MaxHeight $MaxHeight
-    Write-TriageReport -Info $info -Triage $triage
-
+    $triage = $null
     $sample = $null; $projection = $null
-    if (-not $SkipSample) {
+    if (-not $EncodeImmediately) {
+      $triage = Get-TriageAssessment -Info $info -Codec $Codec -MaxHeight $MaxHeight
+      Write-TriageReport -Info $info -Triage $triage
+    }
+
+    if (-not $EncodeImmediately -and -not $SkipSample) {
       $work = Join-Path $tempRoot ('reencode-check-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
       New-Item -ItemType Directory -Path $work -Force | Out-Null
       try {
@@ -1660,21 +1678,28 @@ foreach ($file in $files) {
       }
     }
 
-    $verdict = Get-Verdict -Triage $triage -Sample $sample -Projection $projection `
-      -MinSavingsPercent $MinSavingsPercent -MinVmaf $MinVmaf -MinSavedMB $MinSavedMB
-    $vColor = switch ($verdict.Verdict) { 'WORTH IT' { 'Green' } 'MARGINAL' { 'Yellow' } default { 'Red' } }
-    Write-Host '    Verdict           : ' -NoNewline
-    Write-Host ('{0} ({1})' -f $verdict.Verdict, $verdict.Basis) -ForegroundColor $vColor
-    foreach ($r in $verdict.Reasons) { Write-Host "      $r" -ForegroundColor DarkGray }
+    if ($EncodeImmediately) {
+      $verdict = [pscustomobject]@{ Verdict = 'NOT ANALYZED'; Basis = 'Skipped by -EncodeImmediately'; Reasons = @() }
+    }
+    else {
+      $verdict = Get-Verdict -Triage $triage -Sample $sample -Projection $projection `
+        -MinSavingsPercent $MinSavingsPercent -MinVmaf $MinVmaf -MinSavedMB $MinSavedMB
+      $vColor = switch ($verdict.Verdict) { 'WORTH IT' { 'Green' } 'MARGINAL' { 'Yellow' } default { 'Red' } }
+      Write-Host '    Verdict           : ' -NoNewline
+      Write-Host ('{0} ({1})' -f $verdict.Verdict, $verdict.Basis) -ForegroundColor $vColor
+      foreach ($r in $verdict.Reasons) { Write-Host "      $r" -ForegroundColor DarkGray }
+    }
 
     $outPath = Get-OutputPath -SourcePath $info.Path -Codec $Codec -OutputDir $OutputDir -MaxHeight $MaxHeight
-    Write-NextSteps -Info $info -Triage $triage -Sample $sample -Projection $projection -Verdict $verdict `
-      -Codec $Codec -Crf $Crf -Preset $Preset -OutputPath $outPath -MinVmaf $MinVmaf `
-      -Gpu $selectedGpu -AvailableEncoders $caps.VideoEncoders -MaxHeight $MaxHeight
+    if (-not $EncodeImmediately) {
+      Write-NextSteps -Info $info -Triage $triage -Sample $sample -Projection $projection -Verdict $verdict `
+        -Codec $Codec -Crf $Crf -Preset $Preset -OutputPath $outPath -MinVmaf $MinVmaf `
+        -Gpu $selectedGpu -AvailableEncoders $caps.VideoEncoders -MaxHeight $MaxHeight
+    }
 
     $enc = $null
-    if ($Reencode) {
-      if ($verdict.Verdict -eq 'NOT WORTH IT' -and -not $Force) {
+    if ($Reencode -or $EncodeImmediately) {
+      if (-not $EncodeImmediately -and $verdict.Verdict -eq 'NOT WORTH IT' -and -not $Force) {
         Write-Host '    Skipping re-encode (NOT WORTH IT). Use -Force to override.' -ForegroundColor Yellow
       }
       elseif (Test-Path -LiteralPath $outPath) {
@@ -1695,8 +1720,8 @@ foreach ($file in $files) {
         MaxOutputHeight     = $(if ($MaxHeight -gt 0) { $MaxHeight } else { $null })
         DurationSeconds     = [Math]::Round($info.Duration, 1)
         VideoKbps           = [Math]::Round($info.VideoBitrate / 1000)
-        BitsPerPixel        = [Math]::Round($triage.Bpp, 3)
-        Potential           = $triage.Potential
+        BitsPerPixel        = $(if ($triage) { [Math]::Round($triage.Bpp, 3) } else { $null })
+        Potential           = $(if ($triage) { $triage.Potential } else { $null })
         ProjectedSavingsPct = $(if ($projection) { [Math]::Round($projection.SavingsPercent, 1) } else { $null })
         ProjectedSavedMB    = $(if ($projection) { [Math]::Round($projection.SavedBytes / 1MB) } else { $null })
         EstEncodeMinutes    = $(if ($projection) { [Math]::Round($projection.EstimatedEncodeSeconds / 60, 1) } else { $null })
