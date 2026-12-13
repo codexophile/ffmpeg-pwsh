@@ -35,13 +35,21 @@ function Find-FfmpegInWinGet {
 }
 
 function Find-FfmpegGeneral {
-  $Cmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
+  <#
+    .SYNOPSIS
+        Finds the requested executable on PATH or in known WinGet packages.
+    .OUTPUTS
+        [string] Full path to the executable, or $null if it is not found.
+    .EXAMPLE
+        & .\ffmpeg-find.ps1 -Executable ffprobe
+  #>
+  $Cmd = Get-Command "$Executable.exe" -ErrorAction SilentlyContinue
   if ($Cmd -and $Cmd.Source) {
-    Write-Verbose "ffmpeg found in PATH: $($Cmd.Source)"
+    Write-Verbose "$Executable found in PATH: $($Cmd.Source)"
     return $Cmd.Source
   }
 
-  Write-Verbose 'ffmpeg not found in PATH.'
+  Write-Verbose "$Executable not found in PATH."
 
   # No specific variety requested (or it already failed) — try each known variety
   foreach ($PackageVariety in @('Gyan', 'yt-dlp')) {
