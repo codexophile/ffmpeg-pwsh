@@ -33,13 +33,15 @@
     FFprobe executable or path. Defaults to 'ffprobe' from PATH.
 
 .PARAMETER Encoder
-    Video encoder. Defaults to hevc_nvenc.
+    Video encoder. Defaults to hevc_nvenc. libx265 and libsvtav1 use -Preset and -Cq
+    as their preset and CRF quality settings.
 
 .PARAMETER Preset
-    NVENC preset. Defaults to p6.
+    Encoder preset. Defaults to p6.
 
 .PARAMETER Cq
-    NVENC constant-quality target. Defaults to 27.
+    Constant-quality target. For NVENC this is the CQ value; for libx265 and
+    libsvtav1 this is the CRF value. Defaults to 27.
 
 .PARAMETER Gpu
     NVENC GPU index. Defaults to 0.
@@ -83,7 +85,7 @@ param(
   [string]$FfprobePath,
   [string]$Encoder = 'hevc_nvenc',
   [string]$Preset = 'p6',
-  [ValidateRange(0, 51)]
+  [ValidateRange(0, 63)]
   [int]$Cq = 27,
   [ValidateRange(0, 16)]
   [int]$Gpu = 0,
@@ -357,11 +359,16 @@ $ffmpegArgs.Add('-map_metadata'); $ffmpegArgs.Add('0')
 $ffmpegArgs.Add('-map_chapters'); $ffmpegArgs.Add('-1')
 $ffmpegArgs.Add('-c:v'); $ffmpegArgs.Add($Encoder)
 if ($Encoder -eq 'hevc_nvenc' -or $Encoder -eq 'h264_nvenc' -or $Encoder -eq 'av1_nvenc') {
+  if ($Cq -gt 51) { throw 'NVENC Cq must be between 0 and 51.' }
   $ffmpegArgs.Add('-preset'); $ffmpegArgs.Add($Preset)
   $ffmpegArgs.Add('-rc'); $ffmpegArgs.Add('vbr')
   $ffmpegArgs.Add('-cq'); $ffmpegArgs.Add([string]$Cq)
   $ffmpegArgs.Add('-b:v'); $ffmpegArgs.Add('0')
   $ffmpegArgs.Add('-gpu'); $ffmpegArgs.Add([string]$Gpu)
+}
+elseif ($Encoder -eq 'libx265' -or $Encoder -eq 'libsvtav1') {
+  $ffmpegArgs.Add('-preset'); $ffmpegArgs.Add($Preset)
+  $ffmpegArgs.Add('-crf'); $ffmpegArgs.Add([string]$Cq)
 }
 $ffmpegArgs.Add('-pix_fmt'); $ffmpegArgs.Add($PixelFormat)
 if ($audioOutputLabels.Count -gt 0) {
