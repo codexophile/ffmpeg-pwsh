@@ -20,6 +20,8 @@
 
     Requirements (all free):  winget install Gyan.FFmpeg   (the "full" build includes libx265, libsvtav1, libvmaf)
     Optional: HandBrakeCLI (only used to print equivalent arguments).
+    Use -ProcessFcpxml with one source file to also create a cut/concatenated
+    '<source-name>-cut.mkv' output using FcpxmlToFfmpeg.ps1.
 
     This file must stay ASCII / UTF-8 with BOM if you edit it in an editor that changes encodings, because
     Windows PowerShell 5.1 misreads BOM-less UTF-8 containing non-ASCII characters.
@@ -107,6 +109,11 @@
 .PARAMETER FfprobePath
     Explicit path to ffprobe.exe.
 
+.PARAMETER ProcessFcpxml
+    FCPXML path for a single-source timeline. Creates a cut and concatenated
+    '<source-name>-cut.mkv' file in addition to the normal analysis/re-encode flow.
+    The cut uses the selected codec, CRF and preset on the CPU.
+
 .EXAMPLE
     .\Test-ReencodeWorth.ps1 'D:\Movies\Film.mkv'
     Full analysis with defaults (x265, CRF 20, 5 x 30 s samples, VMAF).
@@ -138,6 +145,10 @@
 .EXAMPLE
     .\Test-ReencodeWorth.ps1 'D:\Movies\Film.mkv' -UseGpu -Gpu 'NVIDIA GeForce RTX 4080'
     Use the named GPU for sample encodes; analysis still runs without modifying the source.
+
+.EXAMPLE
+    .\Test-ReencodeWorth.ps1 'D:\Movies\Film.mkv' -ProcessFcpxml 'D:\Edits\Film.fcpxml' -EncodeImmediately
+    Create Film-cut.mkv from the FCPXML timeline, then encode the original source as usual.
 
 .EXAMPLE
     .\Test-ReencodeWorth.ps1 'D:\Rips' -Recurse -Reencode -Confirm:$false -OutputDir 'E:\Encoded' -ReportPath .\report.csv
@@ -195,7 +206,8 @@ param(
   [string]$ReportPath,
   [switch]$PassThru,
   [string]$FfmpegPath,
-  [string]$FfprobePath
+  [string]$FfprobePath,
+  [ValidateNotNullOrEmpty()][string]$ProcessFcpxml
 )
 
 Set-StrictMode -Version 1.0
@@ -578,7 +590,7 @@ function Get-ProcessorName {
 
   try {
     $names = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop |
-      ForEach-Object { $_.Name.Trim() } | Where-Object { $_ })
+        ForEach-Object { $_.Name.Trim() } | Where-Object { $_ })
   }
   catch {
     throw "Could not identify the CPU for the processing-device report: $($_.Exception.Message)"
@@ -1150,7 +1162,7 @@ function Invoke-SampleAnalysis {
 
     $deviceArgs = if ($Gpu) { @(Get-GpuDeviceArguments -Gpu $Gpu) } else { @() }
     $encode = @('-y', '-v', 'error', '-nostdin') + $deviceArgs +
-      @('-i', $srcClip, '-map', '0:v:0') + $encArgs + @('-an', '-sn', '-dn', $encClip)
+    @('-i', $srcClip, '-map', '0:v:0') + $encArgs + @('-an', '-sn', '-dn', $encClip)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-Native -FilePath $Script:FfmpegExe -Arguments $encode
     $sw.Stop()
@@ -1182,18 +1194,18 @@ function Invoke-SampleAnalysis {
     $vP1 = $sorted[[int][Math]::Floor(0.01 * ($sorted.Count - 1))]
   }
   return [pscustomobject]@{
-    ClipCount   = $done
-    SrcBytes    = $srcBytes
-    EncBytes    = $encBytes
-    SizeRatio   = $encBytes / [double]$srcBytes
+    ClipCount        = $done
+    SrcBytes         = $srcBytes
+    EncBytes         = $encBytes
+    SizeRatio        = $encBytes / [double]$srcBytes
     SourceResolution = '{0}x{1}' -f $Info.Width, $Info.Height
     OutputResolution = $outputResolutions -join ', '
-    SrcSeconds  = $srcSeconds
-    WallSeconds = $wall
-    Speed       = $srcSeconds / [Math]::Max(0.001, $wall)
-    VmafMean    = $vMean
-    VmafP1      = $vP1
-    VmafMin     = $vMin
+    SrcSeconds       = $srcSeconds
+    WallSeconds      = $wall
+    Speed            = $srcSeconds / [Math]::Max(0.001, $wall)
+    VmafMean         = $vMean
+    VmafP1           = $vP1
+    VmafMin          = $vMin
   }
 }
 
@@ -1578,6 +1590,49 @@ function Invoke-Reencode {
   return [pscustomobject]@{ Success = $true; Path = $OutputPath; Bytes = [long]$bytes; SavingsPercent = $pct; Seconds = $sw.Elapsed.TotalSeconds; OutputResolution = $outputResolution }
 }
 
+function Get-FcpxmlOutputPath {
+  [CmdletBinding()]
+  [OutputType([string])]
+  param([Parameter(Mandatory)][string]$SourcePath)
+
+  $directory = Split-Path -Parent $SourcePath
+  $baseName = [System.IO.Path]::GetFileNameWithoutExtension($SourcePath)
+  return (Join-Path $directory "$baseName-cut.mkv")
+}
+
+function Invoke-FcpxmlCut {
+  [CmdletBinding()]
+  [OutputType([string])]
+  param(
+    [Parameter(Mandatory)][string]$XmlPath,
+    [Parameter(Mandatory)][string]$InputPath,
+    [Parameter(Mandatory)][string]$OutputPath,
+    [Parameter(Mandatory)][string]$Encoder,
+    [Parameter(Mandatory)][string]$Preset,
+    [Parameter(Mandatory)][string]$PixelFormat,
+    [Parameter(Mandatory)][int]$Crf
+  )
+
+  if (Test-Path -LiteralPath $OutputPath) {
+    Write-Warning "Cut output already exists, skipping: $OutputPath"
+    return $null
+  }
+
+  $processor = Join-Path $PSScriptRoot 'FcpxmlToFfmpeg.ps1'
+  if (-not (Test-Path -LiteralPath $processor -PathType Leaf)) {
+    throw "FCPXML processor script not found: $processor"
+  }
+
+  Write-Host "[FCPXML] Cutting and concatenating to $OutputPath" -ForegroundColor Cyan
+  & $processor -XmlPath $XmlPath -InputFile $InputPath -OutputFile $OutputPath `
+    -FfmpegPath $Script:FfmpegExe -FfprobePath $Script:FfprobeExe `
+    -Encoder $Encoder -Preset $Preset -Cq $Crf -PixelFormat $PixelFormat -Execute
+  if (-not (Test-Path -LiteralPath $OutputPath -PathType Leaf)) {
+    throw "FCPXML processing did not create the expected output: $OutputPath"
+  }
+  return $OutputPath
+}
+
 #endregion
 
 #region Main
@@ -1594,8 +1649,8 @@ if (-not $Script:FfmpegExe -or -not $Script:FfprobeExe) {
 }
 
 $caps = Get-FfmpegCapabilities
-if (-not $UseGpu -and $Codec -eq 'x265' -and -not $caps.Libx265) { throw 'This ffmpeg build lacks libx265. Install the Gyan "full" build.' }
-if (-not $UseGpu -and $Codec -eq 'av1' -and -not $caps.SvtAv1) { throw 'This ffmpeg build lacks libsvtav1. Install the Gyan "full" build.' }
+if ((-not $UseGpu -or $ProcessFcpxml) -and $Codec -eq 'x265' -and -not $caps.Libx265) { throw 'This ffmpeg build lacks libx265. Install the Gyan "full" build.' }
+if ((-not $UseGpu -or $ProcessFcpxml) -and $Codec -eq 'av1' -and -not $caps.SvtAv1) { throw 'This ffmpeg build lacks libsvtav1. Install the Gyan "full" build.' }
 if (-not $EncodeImmediately -and -not $SkipSample -and -not $SkipVmaf -and -not $caps.Libvmaf) {
   Write-Warning 'This ffmpeg build lacks libvmaf; quality verification will be skipped. The Gyan "full" build includes it.'
   $SkipVmaf = $true
@@ -1624,6 +1679,14 @@ if (-not $EncodeImmediately -and -not (Test-Path -LiteralPath $tempRoot)) { New-
 
 $files = @(Get-VideoFiles -Paths $Path -Recurse:$Recurse)
 if ($files.Count -eq 0) { throw 'No video files found.' }
+if ($ProcessFcpxml) {
+  if ($files.Count -ne 1 -or $files[0].PSIsContainer) {
+    throw '-ProcessFcpxml requires exactly one resolved source video file.'
+  }
+  if (-not (Test-Path -LiteralPath $ProcessFcpxml -PathType Leaf)) {
+    throw "FCPXML file not found: $ProcessFcpxml"
+  }
+}
 $resolutionLabel = if ($MaxHeight -gt 0) { ", max ${MaxHeight}p" } else { '' }
 if ($EncodeImmediately) {
   Write-Host ('Encoding {0} file(s) directly: {1} CRF {2} preset {3}{4}' -f $files.Count, $Codec, $Crf, $Preset, $resolutionLabel) -ForegroundColor White
@@ -1647,6 +1710,16 @@ foreach ($file in $files) {
   Write-Host ('=== [{0}/{1}] {2}' -f $i, $files.Count, $file.FullName) -ForegroundColor White
   try {
     $info = Get-MediaInfo -LiteralPath $file.FullName
+    $cutOutputPath = $null
+    if ($ProcessFcpxml) {
+      $candidateCutOutputPath = Get-FcpxmlOutputPath -SourcePath $info.Path
+      if ($PSCmdlet.ShouldProcess($info.Path, "Cut and concatenate using '$ProcessFcpxml' to '$candidateCutOutputPath'")) {
+        $cutEncoder = if ($Codec -eq 'x265') { 'libx265' } else { 'libsvtav1' }
+        $cutOutputPath = Invoke-FcpxmlCut -XmlPath $ProcessFcpxml -InputPath $info.Path `
+          -OutputPath $candidateCutOutputPath -Encoder $cutEncoder -Preset $Preset -Crf $Crf `
+          -PixelFormat 'yuv420p10le'
+      }
+    }
     $triage = $null
     $sample = $null; $projection = $null
     if (-not $EncodeImmediately) {
@@ -1712,32 +1785,34 @@ foreach ($file in $files) {
     }
 
     $results.Add([pscustomobject]@{
-        Path                = $info.Path
-        SizeBytes           = $info.FileSize
-        Codec               = $info.Codec
-        Resolution          = ('{0}x{1}' -f $info.Width, $info.Height)
-        ProjectedResolution = $(if ($projection) { $projection.ProjectedResolution } else { $null })
-        MaxOutputHeight     = $(if ($MaxHeight -gt 0) { $MaxHeight } else { $null })
-        DurationSeconds     = [Math]::Round($info.Duration, 1)
-        VideoKbps           = [Math]::Round($info.VideoBitrate / 1000)
-        BitsPerPixel        = $(if ($triage) { [Math]::Round($triage.Bpp, 3) } else { $null })
-        Potential           = $(if ($triage) { $triage.Potential } else { $null })
-        ProjectedSavingsPct = $(if ($projection) { [Math]::Round($projection.SavingsPercent, 1) } else { $null })
-        ProjectedSavedMB    = $(if ($projection) { [Math]::Round($projection.SavedBytes / 1MB) } else { $null })
-        EstEncodeMinutes    = $(if ($projection) { [Math]::Round($projection.EstimatedEncodeSeconds / 60, 1) } else { $null })
-        VmafMean            = $(if ($sample -and $null -ne $sample.VmafMean) { [Math]::Round($sample.VmafMean, 2) } else { $null })
-        VmafP1              = $(if ($sample -and $null -ne $sample.VmafP1) { [Math]::Round($sample.VmafP1, 1) } else { $null })
-        Verdict             = $verdict.Verdict
-        Basis               = $verdict.Basis
-        Reasons             = ($verdict.Reasons -join ' | ')
-        Reencoded           = [bool]($enc -and $enc.Success)
-        OutputPath          = $(if ($enc -and $enc.Success) { $enc.Path } else { $null })
+        Path                   = $info.Path
+        SizeBytes              = $info.FileSize
+        Codec                  = $info.Codec
+        Resolution             = ('{0}x{1}' -f $info.Width, $info.Height)
+        ProjectedResolution    = $(if ($projection) { $projection.ProjectedResolution } else { $null })
+        MaxOutputHeight        = $(if ($MaxHeight -gt 0) { $MaxHeight } else { $null })
+        DurationSeconds        = [Math]::Round($info.Duration, 1)
+        VideoKbps              = [Math]::Round($info.VideoBitrate / 1000)
+        BitsPerPixel           = $(if ($triage) { [Math]::Round($triage.Bpp, 3) } else { $null })
+        Potential              = $(if ($triage) { $triage.Potential } else { $null })
+        ProjectedSavingsPct    = $(if ($projection) { [Math]::Round($projection.SavingsPercent, 1) } else { $null })
+        ProjectedSavedMB       = $(if ($projection) { [Math]::Round($projection.SavedBytes / 1MB) } else { $null })
+        EstEncodeMinutes       = $(if ($projection) { [Math]::Round($projection.EstimatedEncodeSeconds / 60, 1) } else { $null })
+        VmafMean               = $(if ($sample -and $null -ne $sample.VmafMean) { [Math]::Round($sample.VmafMean, 2) } else { $null })
+        VmafP1                 = $(if ($sample -and $null -ne $sample.VmafP1) { [Math]::Round($sample.VmafP1, 1) } else { $null })
+        Verdict                = $verdict.Verdict
+        Basis                  = $verdict.Basis
+        Reasons                = ($verdict.Reasons -join ' | ')
+        Reencoded              = [bool]($enc -and $enc.Success)
+        OutputPath             = $(if ($enc -and $enc.Success) { $enc.Path } else { $null })
+        CutOutputPath          = $cutOutputPath
         ActualOutputResolution = $(if ($enc -and $enc.Success) { $enc.OutputResolution } else { $null })
-        ActualSavingsPct    = $(if ($enc -and $enc.Success) { [Math]::Round($enc.SavingsPercent, 1) } else { $null })
+        ActualSavingsPct       = $(if ($enc -and $enc.Success) { [Math]::Round($enc.SavingsPercent, 1) } else { $null })
       })
   }
   catch {
-    Write-Warning "Failed on '$($file.FullName)': $($_.Exception.Message)"
+    Write-Warning "Failed on '$($file.FullName)':"
+    Write-Host $($_.Exception.Message) -ForegroundColor Red
   }
 }
 
@@ -1757,7 +1832,8 @@ if ($results.Count -gt 0) {
         }
       }
       $fileName
-    } }, Codec, Resolution, ProjectedResolution, Potential, ProjectedSavingsPct, ProjectedSavedMB, EstEncodeMinutes, VmafMean, Verdict, Reencoded |
+    } 
+  }, Codec, Resolution, ProjectedResolution, Potential, ProjectedSavingsPct, ProjectedSavedMB, EstEncodeMinutes, VmafMean, Verdict, Reencoded, CutOutputPath |
     Format-Table -AutoSize | Out-Host
   if ($ReportPath) {
     $results | Export-Csv -LiteralPath $ReportPath -NoTypeInformation -Encoding UTF8
